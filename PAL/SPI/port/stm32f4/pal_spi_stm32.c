@@ -24,6 +24,8 @@ typedef struct
     PalSpiDevice pal_device;
     PalSpiId id;
     SPI_HandleTypeDef* hspi;
+    const BspSpiChipSelect* chip_select;
+    bool blocking_chip_select;
     Stm32SpiRequest req;
     unsigned hal_depth;
     bool dispatching;
@@ -74,8 +76,55 @@ static uint32_t ClockRate(const SPI_HandleTypeDef* hspi)
     return 0;
 }
 
+static const BspSpiChipSelect* FindChipSelect(PalSpiId id, const PalSpiConfig* config)
+{
+    if (config->role == PAL_SPI_ROLE_MASTER && config->nss_control == PAL_SPI_NSS_SOFTWARE)
+        return BSP_SPI_GetChipSelect(id);
+    return NULL;
+}
+
+static GPIO_PinState ChipSelectLevel(PalSpiNssPolarity polarity, bool active)
+{
+    const bool active_high = polarity == PAL_SPI_NSS_POLARITY_HIGH;
+    return active == active_high ? GPIO_PIN_SET : GPIO_PIN_RESET;
+}
+
+static void WriteChipSelect(const Stm32Spi* device, bool active)
+{
+    const BspSpiChipSelect* chip_select = device->chip_select;
+    if (chip_select)
+        HAL_GPIO_WritePin(chip_select->port, chip_select->pin,
+                          ChipSelectLevel(device->pal_device.state.config.nss_polarity, active));
+}
+
+static void ConfigureChipSelect(Stm32Spi* device, const BspSpiChipSelect* chip_select,
+                                PalSpiNssPolarity polarity)
+{
+    device->chip_select = chip_select;
+    if (!chip_select) return;
+
+    /* On STM32F4, the GPIO port offsets correspond to the AHB1 clock bits. */
+    const uintptr_t port_index = ((uintptr_t)chip_select->port - GPIOA_BASE) / (GPIOB_BASE - GPIOA_BASE);
+    const uint32_t clock_mask = RCC_AHB1ENR_GPIOAEN << port_index;
+    GPIO_InitTypeDef init = {
+        .Pin = chip_select->pin,
+        .Mode = GPIO_MODE_OUTPUT_PP,
+        .Pull = GPIO_NOPULL,
+        .Speed = GPIO_SPEED_FREQ_LOW,
+    };
+
+    const uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    SET_BIT(RCC->AHB1ENR, clock_mask);
+    (void)READ_BIT(RCC->AHB1ENR, clock_mask);
+    HAL_GPIO_WritePin(chip_select->port, chip_select->pin, ChipSelectLevel(polarity, false));
+    HAL_GPIO_Init(chip_select->port, &init);
+    __set_PRIMASK(mask);
+}
+
 static PalSpiStatus PAL_SPI_STM32_BuildConfig(
-    const SPI_TypeDef* instance, const SPI_InitTypeDef* base, const PalSpiConfig* config, SPI_InitTypeDef* out
+    const SPI_TypeDef* instance, const SPI_InitTypeDef* base, const PalSpiConfig* config,
+    bool automatic_chip_select, SPI_InitTypeDef* out
 )
 {
     if (instance == NULL || base == NULL || config == NULL || out == NULL) return PAL_SPI_STATUS_INVALID_ARGUMENT;
@@ -153,8 +202,12 @@ static PalSpiStatus PAL_SPI_STM32_BuildConfig(
     else
         return PAL_SPI_STATUS_INVALID_ARGUMENT;
 
-    if (config->nss_polarity == PAL_SPI_NSS_POLARITY_HIGH) return PAL_SPI_STATUS_UNSUPPORTED;
-    if (config->nss_polarity != PAL_SPI_NSS_POLARITY_LOW) return PAL_SPI_STATUS_INVALID_ARGUMENT;
+    if (config->nss_polarity == PAL_SPI_NSS_POLARITY_HIGH)
+    {
+        if (!automatic_chip_select) return PAL_SPI_STATUS_UNSUPPORTED;
+    }
+    else if (config->nss_polarity != PAL_SPI_NSS_POLARITY_LOW)
+        return PAL_SPI_STATUS_INVALID_ARGUMENT;
 
     if (config->bit_order == PAL_SPI_BIT_ORDER_MSB_FIRST)
         candidate.FirstBit = SPI_FIRSTBIT_MSB;
@@ -189,7 +242,7 @@ PalSpiStatus PAL_SPI_Port_CheckIdle(void* port_context)
 {
     const Stm32Spi* device = (Stm32Spi*)port_context;
     const SPI_HandleTypeDef* hspi = device->hspi;
-    if (hspi->State != HAL_SPI_STATE_READY) return PAL_SPI_STATUS_BUSY;
+    if (hspi->State != HAL_SPI_STATE_READY || device->blocking_chip_select) return PAL_SPI_STATUS_BUSY;
     return PAL_SPI_STATUS_OK;
 }
 
@@ -203,8 +256,9 @@ PalSpiStatus PAL_SPI_Port_Init(void* port_context, PalSpiConfig* applied)
     const PalSpiConfig* config = BSP_SPI_Get_Config(device->id);
     if (instance == NULL || defaults == NULL || config == NULL)
         return PAL_SPI_STATUS_PORT_ERROR;
+    const BspSpiChipSelect* chip_select = FindChipSelect(device->id, config);
     SPI_InitTypeDef candidate;
-    PalSpiStatus status = PAL_SPI_STM32_BuildConfig(instance, defaults, config, &candidate);
+    PalSpiStatus status = PAL_SPI_STM32_BuildConfig(instance, defaults, config, chip_select != NULL, &candidate);
     if (status != PAL_SPI_STATUS_OK) return status;
 
     hspi->Instance = instance;
@@ -215,6 +269,7 @@ PalSpiStatus PAL_SPI_Port_Init(void* port_context, PalSpiConfig* applied)
         if (HAL_SPI_DeInit(hspi) != HAL_OK) return PAL_SPI_STATUS_PORT_ERROR;
         return status;
     }
+    ConfigureChipSelect(device, chip_select, config->nss_polarity);
     *applied = *config;
     applied->actual_clk_freq_hz = ClockRate(hspi);
     return PAL_SPI_STATUS_OK;
@@ -223,7 +278,7 @@ PalSpiStatus PAL_SPI_Port_Init(void* port_context, PalSpiConfig* applied)
 PalSpiStatus PAL_SPI_Port_AttachInitialized(void* port_context, PalSpiConfig* current)
 {
     /** Check if the SPI instance is initialized and ready. */
-    const Stm32Spi* device = (Stm32Spi*)port_context;
+    Stm32Spi* device = (Stm32Spi*)port_context;
     const SPI_HandleTypeDef* hspi = device->hspi;
     if (hspi->Instance == NULL || hspi->State == HAL_SPI_STATE_RESET)
         return PAL_SPI_STATUS_NOT_INITIALIZED;
@@ -294,6 +349,10 @@ PalSpiStatus PAL_SPI_Port_AttachInitialized(void* port_context, PalSpiConfig* cu
     else
         return PAL_SPI_STATUS_PORT_ERROR;
 
+    const BspSpiChipSelect* chip_select = FindChipSelect(device->id, &config);
+    if (chip_select)
+        config.nss_polarity = BSP_SPI_Get_Config(device->id)->nss_polarity;
+    ConfigureChipSelect(device, chip_select, config.nss_polarity);
     *current = config;
     return PAL_SPI_STATUS_OK;
 }
@@ -301,7 +360,9 @@ PalSpiStatus PAL_SPI_Port_AttachInitialized(void* port_context, PalSpiConfig* cu
 PalSpiStatus PAL_SPI_Port_DeInit(void* port_context)
 {
     Stm32Spi* device = (Stm32Spi*)port_context;
-    return PAL_SPI_STM32_Convert_Status(HAL_SPI_DeInit(device->hspi));
+    PalSpiStatus status = PAL_SPI_STM32_Convert_Status(HAL_SPI_DeInit(device->hspi));
+    if (status == PAL_SPI_STATUS_OK) device->chip_select = NULL;
+    return status;
 }
 
 PalSpiStatus PAL_SPI_Port_Reconfigure(
@@ -312,15 +373,20 @@ PalSpiStatus PAL_SPI_Port_Reconfigure(
     Stm32Spi* device = (Stm32Spi*)port_context;
     SPI_HandleTypeDef* hspi = device->hspi;
     *modified = false;
+    const BspSpiChipSelect* chip_select = FindChipSelect(device->id, new_config);
     SPI_InitTypeDef candidate;
-    PalSpiStatus status = PAL_SPI_STM32_BuildConfig(hspi->Instance, &hspi->Init, new_config, &candidate);
+    PalSpiStatus status = PAL_SPI_STM32_BuildConfig(hspi->Instance, &hspi->Init, new_config,
+                                                     chip_select != NULL, &candidate);
     if (status != PAL_SPI_STATUS_OK) return status;
     *modified = true;
+    /* Resume transfers once the PAL commits the new configuration. */
+    device->pal_device.state.ready = false;
     hspi->Init = candidate;
 
     status = PAL_SPI_STM32_Convert_Status(HAL_SPI_Init(hspi));
     if (status == PAL_SPI_STATUS_OK)
     {
+        ConfigureChipSelect(device, chip_select, new_config->nss_polarity);
         new_config->actual_clk_freq_hz = ClockRate(hspi);
     }
     return status;
@@ -378,6 +444,22 @@ static PalSpiStatus Blocking(Stm32Spi* device, const uint8_t* tx, uint8_t* rx,
     uint16_t frames;
     PalSpiStatus status = FrameCount(hspi, tx, rx, length, &frames);
     if (status != PAL_SPI_STATUS_OK) return status;
+    if (device->chip_select)
+    {
+        /* Keep IRQ callers out until HAL has entered and left the blocking transfer. */
+        const uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        if (PAL_SPI_Port_CheckIdle(device) != PAL_SPI_STATUS_OK ||
+            device->pal_device.transfer.state != PAL_SPI_ASYNC_IDLE)
+        {
+            __set_PRIMASK(mask);
+            return PAL_SPI_STATUS_BUSY;
+        }
+        device->blocking_chip_select = true;
+        WriteChipSelect(device, true);
+        __set_PRIMASK(mask);
+    }
+
     PrepareReceive(hspi, tx, rx, length);
     HAL_StatusTypeDef hal;
     if (tx && rx) hal = HAL_SPI_TransmitReceive(hspi, tx, rx, frames, timeout);
@@ -390,8 +472,21 @@ static PalSpiStatus Blocking(Stm32Spi* device, const uint8_t* tx, uint8_t* rx,
         *transferred = BufferProgress(hspi, tx, rx, length);
         status = hal == HAL_TIMEOUT || hspi->ErrorCode == HAL_SPI_ERROR_FLAG
             ? PAL_SPI_STATUS_TIMEOUT : PAL_SPI_STATUS_IO_ERROR;
+        if (device->blocking_chip_select)
+        {
+            __HAL_SPI_DISABLE(hspi);
+            __HAL_SPI_CLEAR_OVRFLAG(hspi);
+        }
     }
-    if (rx && !tx && hal != HAL_BUSY && !RestoreReceiver(device)) return PAL_SPI_STATUS_PORT_ERROR;
+    if (rx && !tx && hal != HAL_BUSY && !RestoreReceiver(device)) status = PAL_SPI_STATUS_PORT_ERROR;
+    if (device->blocking_chip_select)
+    {
+        const uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        WriteChipSelect(device, false);
+        device->blocking_chip_select = false;
+        __set_PRIMASK(mask);
+    }
     return status;
 }
 
@@ -479,6 +574,7 @@ static void LeaveHal(Stm32Spi* device)
         while (device->req.pending && device->hspi->State == HAL_SPI_STATE_READY && ChannelsStopped(device))
         {
             Stm32SpiRequest completed = device->req;
+            WriteChipSelect(device, false);
             device->req = (Stm32SpiRequest){0};
             __set_PRIMASK(mask);
             if (completed.rx && !completed.tx && !RestoreReceiver(device))
@@ -507,10 +603,11 @@ static PalSpiStatus Start(Stm32Spi* device, PalSpiAsyncMode mode, const uint8_t*
     if (status != PAL_SPI_STATUS_OK) return status;
 
     PrepareReceive(hspi, tx, rx, length);
-    ++device->hal_depth;
-    device->req = (Stm32SpiRequest){.tx = tx, .rx = rx, .uses_tx_dma = mode == PAL_SPI_ASYNC_DMA && (tx || duplex_dma)};
     uint32_t mask = __get_PRIMASK();
     __disable_irq(); /* Install both stream callbacks before either IRQ runs. */
+    ++device->hal_depth;
+    device->req = (Stm32SpiRequest){.tx = tx, .rx = rx, .uses_tx_dma = mode == PAL_SPI_ASYNC_DMA && (tx || duplex_dma)};
+    WriteChipSelect(device, true);
     HAL_StatusTypeDef hal;
     if (mode == PAL_SPI_ASYNC_DMA)
     {
@@ -553,7 +650,11 @@ static PalSpiStatus Start(Stm32Spi* device, PalSpiAsyncMode mode, const uint8_t*
         }
         hspi->State = HAL_SPI_STATE_READY;
     }
-    if (hal != HAL_OK) device->req = (Stm32SpiRequest){0};
+    if (hal != HAL_OK)
+    {
+        WriteChipSelect(device, false);
+        device->req = (Stm32SpiRequest){0};
+    }
     __set_PRIMASK(mask);
     LeaveHal(device);
     return PAL_SPI_STM32_Convert_Status(hal);

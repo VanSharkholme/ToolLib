@@ -48,6 +48,12 @@ const PalSpiConfig *BSP_SPI_Get_Config(PalSpiId id)
     return BSP_SPI_Get_Handle(id) ? &defaults : NULL;
 }
 
+const BspSpiChipSelect *BSP_SPI_GetChipSelect(PalSpiId id)
+{
+    (void)id;
+    return NULL;
+}
+
 PalSpiAsyncSupport BSP_SPI_Get_TxAsyncSupport(PalSpiId id)
 {
     return BSP_SPI_Get_Handle(id) ? PAL_SPI_ASYNC_SUPPORT_IRQ_DMA : PAL_SPI_ASYNC_SUPPORT_NONE;

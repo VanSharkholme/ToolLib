@@ -11,7 +11,9 @@ The BSP supplies stable handles and instances, default HAL and PAL configuration
 and IRQ/DMA support per direction. `BSP_SPI_NUM` covers the highest mapped ID
 plus one, including any holes. Getters return NULL or no support for holes.
 Use `PAL_SPI_Init` for a reset handle or `PAL_SPI_AttachInitialized` after
-CubeMX initialization. Board code owns clock setup, MSP, pins and NVIC routing.
+CubeMX initialization. Board code owns SPI clock setup, MSP, bus pins and NVIC
+routing. For automatic software chip select the port configures the GPIO
+provided by `BSP_SPI_GetChipSelect()`.
 
 ## Interrupts
 
@@ -44,8 +46,10 @@ by the PAL. Completions may run in the IRQ handler and may submit another reques
   The port reads the current APB clock and selects a divisor from 2 through 256.
 - Frames are 8 or 16 bits. Lengths and callback counts are bytes. A request must
   contain whole, naturally aligned frames and fit the HAL limit of 65535 frames.
-  NSS is active low. With software NSS the application drives the external chip
-  select GPIO as needed. F4 hardware output NSS follows peripheral enable.
+  With master software NSS, a BSP chip-select mapping enables automatic GPIO
+  control for each transfer and supports either polarity. Returning NULL leaves
+  software chip select to the application. F4 hardware output NSS is active low
+  and follows peripheral enable.
 - Separate-line TX-only uses the two-line hardware configuration. Attaching that
   configuration imports TX/RX capability. Shared-line TX/RX is sequential.
   In two-line master receive the port fills the receive buffer with 0xff for
