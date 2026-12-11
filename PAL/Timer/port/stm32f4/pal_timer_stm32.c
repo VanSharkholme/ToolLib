@@ -26,6 +26,11 @@ static Stm32Timer devices[BSP_TIMER_NUM] = {
         .id = PAL_TIMER2,
         .htim = &htim3,
     },
+    [PAL_TIMER3] = {
+        .pal_device.port_context = &devices[PAL_TIMER3],
+        .id = PAL_TIMER3,
+        .htim = &htim11,
+    }
 };
 
 _Static_assert(sizeof devices / sizeof devices[0] == BSP_TIMER_NUM, "BSP timer count must match the device table");
